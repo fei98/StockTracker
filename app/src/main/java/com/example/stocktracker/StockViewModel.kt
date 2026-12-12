@@ -5,9 +5,13 @@ import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -32,33 +36,39 @@ class StockViewModel(
         _overviewTab.value = tab
     }
 
+    private val _realizedSelection = MutableStateFlow(RealizedSelection())
+    internal val realizedSelection = _realizedSelection.asStateFlow()
+
+    internal fun selectRealizedPeriod(selection: RealizedSelection) {
+        _realizedSelection.value = selection
+    }
+
     /** 当前费率配置（内存态；feeStore 非空时持久化） */
     var feeConfig: FeeConfig = initialFeeConfig ?: feeStore?.load() ?: FeeConfig()
         private set
 
-    /** 今日分时数据（按当前选中股票，弹窗内缓存） */
-    private val _intraday = MutableStateFlow<List<MinutePoint>?>(null)
-    val intraday: StateFlow<List<MinutePoint>?> = _intraday.asStateFlow()
+    internal data class IntradayResult(val snapshot: IntradaySnapshot?, val warning: String? = null)
 
-    /** 分时加载中 */
-    private val _intradayLoading = MutableStateFlow(false)
-    val intradayLoading: StateFlow<Boolean> = _intradayLoading.asStateFlow()
+    private val intradayCache = mutableMapOf<String, IntradaySnapshot>()
 
-    private var intradayStockKey: String? = null
-
-    /** 加载当前选中股票的今日分时（切股后首次点分时重新拉取；force=true 强制刷新） */
-    fun loadIntraday(force: Boolean = false) {
-        val acc = _state.value.selected ?: return
-        val stock = acc.stock
-        if (_intradayLoading.value) return
-        if (!force && intradayStockKey == stock.marketCode) return // 已缓存该股
-        _intradayLoading.value = true
-        viewModelScope.launch {
-            val data = withContext(Dispatchers.IO) { api.fetchIntraday(stock) }
-            _intraday.value = data
-            intradayStockKey = if (data != null) stock.marketCode else null
-            _intradayLoading.value = false
+    /** Each visible dialog starts a fresh request, then polls without overlapping calls. */
+    internal fun intraday(stock: Stock) = flow {
+        while (true) {
+            emit(loadIntraday(stock))
+            delay(10_000)
         }
+    }
+
+    private suspend fun loadIntraday(stock: Stock): IntradayResult {
+        val incoming = api.fetchIntraday(stock)
+        currentCoroutineContext().ensureActive()
+        val cached = intradayCache[stock.marketCode]
+        if (incoming == null) return IntradayResult(cached, "分时刷新失败")
+        if (cached != null && incoming.isOlderThan(cached)) {
+            return IntradayResult(cached, "行情源返回了较早的数据")
+        }
+        intradayCache[stock.marketCode] = incoming
+        return IntradayResult(incoming)
     }
 
     private var nextId = 1L

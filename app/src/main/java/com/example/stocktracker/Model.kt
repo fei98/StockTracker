@@ -1,6 +1,7 @@
 package com.example.stocktracker
 
 import java.text.SimpleDateFormat
+import java.time.LocalDate
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
@@ -307,10 +308,20 @@ data class MinutePoint(
     val minute: Int,
     val price: Double,
     val cumVolume: Long,
-    val cumAmount: Double
+    val cumAmount: Double,
+    val hhmm: String
 ) {
     /** 到该分钟的均价 = 累计额 / 累计股数（累计量×100），累计量为 0 时退回现价 */
     val avgPrice: Double get() = if (cumVolume > 0) cumAmount / (cumVolume * 100.0) else price
+}
+
+/** Keep exchange time because 11:30 and 13:00 share the same chart coordinate. */
+data class IntradaySnapshot(val date: LocalDate, val points: List<MinutePoint>) {
+    val lastTime: String get() = points.last().hhmm
+    val timeLabel: String get() = "$date ${lastTime.take(2)}:${lastTime.takeLast(2)}"
+
+    fun isOlderThan(other: IntradaySnapshot): Boolean =
+        date < other.date || (date == other.date && lastTime < other.lastTime)
 }
 
 /** 交易时间戳 → 分时分钟索引（0=9:30，午休跳过，越界收敛到 [0,239]） */

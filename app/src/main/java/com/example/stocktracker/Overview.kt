@@ -1,23 +1,36 @@
 package com.example.stocktracker
 
+import java.time.DayOfWeek
+import java.time.LocalDate
+import java.time.YearMonth
+import java.time.ZoneId
 import java.util.Calendar
 
-/** 账户总览标签卡 */
+/** Overview metrics in display order. */
 enum class OverviewTab(val label: String) {
     FLOAT("浮盈"),
-    VALUE("市值"),
+    COST("成本"),
+    TRIGGERED("已触发"),
     REALIZED("已实现"),
-    SHARES("股数"),
     TRADES("交易"),
-    TRIGGERED("已触发")
+    VALUE("市值"),
+    SHARES("股数")
 }
 
-/** 总览单项（一只股票的某个口径） */
-data class OverviewEntry(val name: String, val value: Double)
+// The view model uses null for the weekly trend panel.
+internal val overviewTabs: List<OverviewTab?> = OverviewTab.entries + listOf(null)
+
+/** Clickable rows retain the source account index through filtering and sorting. */
+data class OverviewEntry(val name: String, val value: Double, val accountIndex: Int? = null)
 
 /** 按口径聚合各股票数据（纯函数，可单测） */
 fun overviewEntries(accounts: List<StockAccount>, tab: OverviewTab): List<OverviewEntry> = when (tab) {
-    OverviewTab.FLOAT -> accounts.map { OverviewEntry(it.stock.name, it.floatingPnlFee) }
+    OverviewTab.FLOAT -> accounts.mapIndexed { index, account ->
+        OverviewEntry(account.stock.name, account.floatingPnlFee, index)
+    }
+    OverviewTab.COST -> accounts.mapIndexedNotNull { index, account ->
+        if (account.totalQty > 0) OverviewEntry(account.stock.name, account.totalCost, index) else null
+    }
     OverviewTab.VALUE -> accounts.map { OverviewEntry(it.stock.name, it.marketValue) }
     OverviewTab.REALIZED -> accounts.map { OverviewEntry(it.stock.name, it.realizedPnlFee) }
     OverviewTab.SHARES -> accounts.map { OverviewEntry(it.stock.name, it.totalQty.toDouble()) }
@@ -63,6 +76,50 @@ sealed interface RealizedRange {
     data class Month(val year: Int, val month: Int) : RealizedRange
     data class Day(val dateMillis: Long) : RealizedRange
     data class Year(val year: Int) : RealizedRange
+}
+
+internal enum class RealizedGranularity { DAY, MONTH, YEAR }
+
+internal fun latestWeekday(today: LocalDate): LocalDate = when (today.dayOfWeek) {
+    DayOfWeek.SATURDAY -> today.minusDays(1)
+    DayOfWeek.SUNDAY -> today.minusDays(2)
+    else -> today
+}
+
+/** Unset periods follow the local date until the user makes an explicit choice. */
+internal data class RealizedSelection(
+    val granularity: RealizedGranularity = RealizedGranularity.DAY,
+    val day: LocalDate? = null,
+    val calendarMonth: YearMonth? = null,
+    val month: RealizedRange.Month? = null,
+    val year: RealizedRange.Year? = null
+) {
+    fun selectedDay(today: LocalDate) = day ?: latestWeekday(today)
+
+    fun selectDay(date: LocalDate) = copy(day = date, calendarMonth = YearMonth.from(date))
+
+    fun range(today: LocalDate): RealizedRange = when (granularity) {
+        RealizedGranularity.DAY -> RealizedRange.Day(
+            selectedDay(today).atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli()
+        )
+        RealizedGranularity.MONTH -> month ?: RealizedRange.ThisMonth
+        RealizedGranularity.YEAR -> year ?: RealizedRange.Year(today.year)
+    }
+}
+
+/** Monday-to-Friday rows with blanks outside the visible dates. */
+internal fun realizedCalendarWeeks(month: YearMonth, today: LocalDate): List<List<LocalDate?>> {
+    val cells = buildList<LocalDate?> {
+        for (day in 1..month.lengthOfMonth()) {
+            val date = month.atDay(day)
+            if (date > today) break
+            if (date.dayOfWeek.value > 5) continue
+            if (isEmpty()) repeat(date.dayOfWeek.value - 1) { add(null) }
+            add(date)
+        }
+        while (size % 5 != 0) add(null)
+    }
+    return cells.chunked(5)
 }
 
 /** 该时间段对应的 [开始毫秒, 结束毫秒)（与 isSameDay 同用默认时区，纯函数可单测） */

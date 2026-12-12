@@ -4,6 +4,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import org.json.JSONObject
+import java.time.LocalDate
+import java.time.format.DateTimeFormatter
 import java.nio.charset.Charset
 import java.util.concurrent.TimeUnit
 
@@ -106,21 +109,17 @@ open class StockApi(
     /** 按完整代码取原始行情文本（预测模块用），失败返回 null */
     open suspend fun fetchRaw(query: String): String? = fetch(query)
 
-    /**
-     * 今日分时数据（分钟点列表，时间从 9:30 起）。
-     * 数据行："0930 3.497 166308 58157907.60"（时间 价格 累计量 累计额）
-     */
-    open suspend fun fetchIntraday(stock: Stock): List<MinutePoint>? {
-        val raw = fetchMinute(stock) ?: return null
-        return parseMinuteData(raw)
-    }
-
-    private suspend fun fetchMinute(stock: Stock): String? = withContext(Dispatchers.IO) {
+    /** Fetch a dated intraday series for the requested instrument. */
+    open suspend fun fetchIntraday(stock: Stock): IntradaySnapshot? = withContext(Dispatchers.IO) {
         runCatching {
             val req = Request.Builder()
                 .url("https://web.ifzq.gtimg.cn/appstock/app/minute/query?code=${stock.marketCode}")
+                .header("Cache-Control", "no-cache")
                 .build()
-            client.newCall(req).execute().use { resp -> resp.body?.string() }
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use null
+                resp.body?.string()?.let { parseMinuteData(it, stock.marketCode) }
+            }
         }.getOrNull()
     }
 
@@ -184,33 +183,38 @@ private fun extractArray(raw: String, key: String): String? {
     return null
 }
 
-/**
- * 解析今日分时（腾讯 minute/query，纯字符串/正则，不依赖 org.json 便于单测）。
- * 结构：{"code":0,...,"data":{"sz159915":{"data":{"data":["0930 3.497 166308 58157907.60",...]}}}}
- */
-fun parseMinuteData(raw: String): List<MinutePoint>? {
-    // 取第一处 `"data": [ ... ]`（外层包裹对象与行情块都是 `{}`，会跳过）
-    val arrMatch = Regex("\"data\"\\s*:\\s*(\\[.*?\\])", RegexOption.DOT_MATCHES_ALL).find(raw)
-        ?: return null
-    val tokens = Regex("\"(\\d{4})\\s+([\\d.]+)\\s+(\\d+)\\s+([\\d.]+)\"")
-        .findAll(arrMatch.groupValues[1])
-    val points = tokens.mapNotNull { m ->
-        val g = m.groupValues
-        val minute = parseMinuteIndex(g[1]) ?: return@mapNotNull null
-        val price = g[2].toDoubleOrNull() ?: return@mapNotNull null
-        val vol = g[3].toLongOrNull() ?: return@mapNotNull null
-        val amt = g[4].toDoubleOrNull() ?: return@mapNotNull null
-        MinutePoint(minute, price, vol, amt)
-    }.toList()
-    return points.takeIf { it.isNotEmpty() }
-}
+/** Match the instrument and use the trading date supplied by the exchange feed. */
+fun parseMinuteData(raw: String, marketCode: String): IntradaySnapshot? = runCatching {
+    val response = JSONObject(raw)
+    if (response.optInt("code", -1) != 0) return null
+    val series = response.getJSONObject("data").getJSONObject(marketCode).getJSONObject("data")
+    val date = LocalDate.parse(series.getString("date"), DateTimeFormatter.BASIC_ISO_DATE)
+    val rows = series.getJSONArray("data")
+    val whitespace = Regex("\\s+")
+    val points = buildList {
+        for (i in 0 until rows.length()) {
+            val fields = rows.optString(i).trim().split(whitespace)
+            if (fields.size < 4) continue
+            val minute = parseMinuteIndex(fields[0]) ?: continue
+            val price = fields[1].toDoubleOrNull()?.takeIf { it.isFinite() && it > 0 } ?: continue
+            val volume = fields[2].toLongOrNull() ?: continue
+            val amount = fields[3].toDoubleOrNull()?.takeIf { it.isFinite() } ?: continue
+            add(MinutePoint(minute, price, volume, amount, fields[0]))
+        }
+    }.sortedBy { it.hhmm }
+    if (points.isEmpty()) null else IntradaySnapshot(date, points)
+}.getOrNull()
 
 /** "0930" → 交易分钟索引（9:30=0；11:30=120；午休压缩：13:00 从 120 继续；15:00=240） */
 fun parseMinuteIndex(hhmm: String): Int? {
-    if (hhmm.length != 4) return null
+    if (hhmm.length != 4 || hhmm.any { it !in '0'..'9' }) return null
     val h = hhmm.substring(0, 2).toIntOrNull() ?: return null
     val m = hhmm.substring(2, 4).toIntOrNull() ?: return null
-    if (h < 9 || h > 15) return null
-    val idx = if (h <= 11) (h - 9) * 60 + m - 30 else 120 + (h - 13) * 60 + m
-    return if (idx in 0..240) idx else null
+    if (m !in 0..59) return null
+    val minutes = h * 60 + m
+    return when (minutes) {
+        in 570..690 -> minutes - 570
+        in 780..900 -> 120 + minutes - 780
+        else -> null
+    }
 }

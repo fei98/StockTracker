@@ -63,13 +63,16 @@ class MarketDataTest {
 
     @Test
     fun 分时数据_解析与均价推导() {
-        val json = """{"code":0,"msg":"","data":{"sz159915":{"data":{"data":[
+        val json = """{"code":0,"msg":"","data":{"sz159915":{"data":{"date":"20261211","data":[
             "0930 3.497 100 500.00",
             "0931 3.510 300 1500.00",
             "1130 3.520 400 2050.00",
             "1300 3.530 600 3150.00"
         ]}}}}"""
-        val pts = parseMinuteData(json)!!
+        val snapshot = parseMinuteData(json, "sz159915")!!
+        assertEquals("2026-12-11 13:00", snapshot.timeLabel)
+        assertNull(parseMinuteData(json, "sz000001"))
+        val pts = snapshot.points
         assertEquals(4, pts.size)
         assertEquals(0, pts[0].minute)          // 9:30 → 0
         assertEquals(1, pts[1].minute)          // 9:31 → 1
@@ -83,9 +86,24 @@ class MarketDataTest {
 
     @Test
     fun 分时数据_异常返回null或空() {
-        assertNull(parseMinuteData("not json"))
-        assertNull(parseMinuteData("""{"code":1,"data":{}}"""))
-        assertNull(parseMinuteData("""{"code":0,"data":{"sz159915":{"data":{"data":[]}}}}"""))
+        assertNull(parseMinuteData("not json", "sz159915"))
+        assertNull(parseMinuteData("""{"code":1,"data":{}}""", "sz159915"))
+        assertNull(parseMinuteData("""{"code":0,"data":{"sz159915":{"data":{"date":"20261211","data":[]}}}}""", "sz159915"))
+    }
+
+    @Test
+    fun timestampUsesTheLastValidPlottedMinute() {
+        val json = """{"code":0,"data":{"sh600519":{"data":{"date":"20261211","data":[
+            "1500 1542 49685 7631171722.60",
+            "1430 1541 46100 7100000000.00",
+            "1530 1542 49736 7639035922.84"
+        ]}}}}"""
+        val snapshot = parseMinuteData(json, "sh600519")!!
+        assertEquals("2026-12-11 15:00", snapshot.timeLabel)
+        assertEquals(listOf(210, 240), snapshot.points.map { it.minute })
+        assertNull(parseMinuteData(json.replace("20261211", "20260230"), "sh600519"))
+        assertNull(parseMinuteIndex("1060"))
+        assertNull(parseMinuteIndex("1200"))
     }
 
     @Test

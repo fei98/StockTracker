@@ -84,6 +84,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.key
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -144,17 +145,23 @@ import com.example.stocktracker.WeeklyTrendResult
 import com.example.stocktracker.WeeklyTrendViewModel
 import com.example.stocktracker.isAStock
 import com.example.stocktracker.overviewEntries
+import com.example.stocktracker.overviewTabs
 import com.example.stocktracker.sellableNote
 import com.example.stocktracker.realizedEntriesInRange
 import com.example.stocktracker.realizedRangeLabel
 import com.example.stocktracker.realizedDayTotalsInMonth
 import com.example.stocktracker.realizedMonthTotals
 import com.example.stocktracker.realizedYearTotals
-import com.example.stocktracker.daysInMonth
+import com.example.stocktracker.RealizedGranularity
+import com.example.stocktracker.RealizedSelection
+import com.example.stocktracker.latestWeekday
+import com.example.stocktracker.realizedCalendarWeeks
 import com.example.stocktracker.RealizedRange
 import com.example.stocktracker.allTradesSorted
 import com.example.stocktracker.dayLabel
-import java.util.Calendar
+import java.time.LocalDate
+import java.time.YearMonth
+import java.time.ZoneId
 import java.util.Locale
 import com.example.stocktracker.sellableNote
 import kotlinx.coroutines.Dispatchers
@@ -196,6 +203,7 @@ fun StockApp(onLeaveTask: () -> Unit) {
     val signatureFingerprint = remember { signatureFingerprintOf(context) }
     val state by vm.state.collectAsStateWithLifecycle()
     val overviewTab by vm.overviewTab.collectAsStateWithLifecycle()
+    val realizedSelection by vm.realizedSelection.collectAsStateWithLifecycle()
     val acc = state.selected
     val weekVm: WeeklyTrendViewModel = viewModel { WeeklyTrendViewModel() }
     val weekUi by weekVm.ui.collectAsStateWithLifecycle()
@@ -220,8 +228,6 @@ fun StockApp(onLeaveTask: () -> Unit) {
     var updateCheck by remember { mutableStateOf<UpdateCheckState?>(null) }
     val uiScope = rememberCoroutineScope()
     var showIntradayDialog by remember { mutableStateOf(false) }
-    val intraday by vm.intraday.collectAsStateWithLifecycle()
-    val intradayLoading by vm.intradayLoading.collectAsStateWithLifecycle()
     var selectedTab by remember { mutableStateOf(0) } // 0 首页 / 1 总览 / 2 我的
     var minePage by remember { mutableStateOf(MinePage.MENU) }
     // Keep a terminal callback at the root; legacy OEM fallback dispatch can re-enter back handling.
@@ -304,6 +310,8 @@ fun StockApp(onLeaveTask: () -> Unit) {
                     feeConfig = vm.feeConfig,
                     selectedTab = overviewTab,
                     onSelectTab = vm::selectOverviewTab,
+                    realizedSelection = realizedSelection,
+                    onRealizedChange = vm::selectRealizedPeriod,
                     weekUi = weekUi,
                     onRefreshTrends = { weekVm.refreshAll(state.accounts) },
                     onRefreshData = { vm.refreshAll() },
@@ -334,10 +342,7 @@ fun StockApp(onLeaveTask: () -> Unit) {
                     onRefreshAll = vm::refreshAll,
                     onEditPrice = { showPriceDialog = true },
                     onRefreshPrice = vm::refreshPrice,
-                    onIntraday = {
-                        vm.loadIntraday()
-                        showIntradayDialog = true
-                    },
+                    onIntraday = { showIntradayDialog = true },
                     onRefreshTrend = {
                         acc?.let { weekVm.refresh(it.stock, force = true) }
                     },
@@ -469,22 +474,19 @@ fun StockApp(onLeaveTask: () -> Unit) {
     }
 
     if (showIntradayDialog && acc != null) {
-        val now = System.currentTimeMillis()
-        // 今日买卖点（用于分时图标记）
-        val todayBuys = acc.trades
-            .filter { it.type == TradeType.BUY && isSameDay(it.time, now) }
-            .map { minuteIndexOf(it.time) to it.price }
-        val todaySells = acc.trades
-            .filter { it.type == TradeType.SELL && isSameDay(it.time, now) }
-            .map { minuteIndexOf(it.time) to it.price }
+        val stock = acc.stock
+        val result by key(stock.marketCode) {
+            remember { vm.intraday(stock) }.collectAsStateWithLifecycle(initialValue = null)
+        }
+        val snapshot = result?.snapshot
+        val chartDay = snapshot?.date?.atStartOfDay(ZoneId.systemDefault())?.toInstant()?.toEpochMilli()
+        val trades = acc.trades.filter { chartDay != null && isSameDay(it.time, chartDay) }
         IntradayDialog(
-            points = intraday,
-            loading = intradayLoading,
+            result = result,
             prevClose = acc.prevClose,
-            stockName = acc.stock.name,
-            buys = todayBuys,
-            sells = todaySells,
-            onRefresh = { vm.loadIntraday(force = true) },
+            stockName = stock.name,
+            buys = trades.filter { it.type == TradeType.BUY }.map { minuteIndexOf(it.time) to it.price },
+            sells = trades.filter { it.type == TradeType.SELL }.map { minuteIndexOf(it.time) to it.price },
             onDismiss = { showIntradayDialog = false }
         )
     }
@@ -1372,31 +1374,28 @@ private fun ClearDialog(
 // ---------------- 今日分时图弹窗 ----------------
 @Composable
 private fun IntradayDialog(
-    points: List<MinutePoint>?,
-    loading: Boolean,
+    result: StockViewModel.IntradayResult?,
     prevClose: Double?,
     stockName: String,
     buys: List<Pair<Int, Double>>,
     sells: List<Pair<Int, Double>>,
-    onRefresh: () -> Unit,
     onDismiss: () -> Unit
 ) {
-    // 弹窗打开期间每 10 秒自动刷新分时数据（关闭即取消）
-    LaunchedEffect(Unit) {
-        while (true) {
-            delay(10_000)
-            onRefresh()
-        }
-    }
+    val snapshot = result?.snapshot
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("$stockName 分时") },
         text = {
             Column {
                 when {
-                    loading && points == null -> HintText("分时加载中…")
-                    points == null -> HintText("分时数据获取失败，请检查网络")
-                    else -> IntradayChart(points, prevClose, buys, sells)
+                    result == null -> HintText("分时加载中…")
+                    snapshot == null -> HintText("分时数据获取失败，请检查网络")
+                    else -> {
+                        Text("行情截至 ${snapshot.timeLabel}", fontSize = 12.sp)
+                        result.warning?.let { Text("$it，已保留上次行情", fontSize = 12.sp, color = MaterialTheme.colorScheme.error) }
+                        Spacer(Modifier.height(6.dp))
+                        IntradayChart(snapshot.points, prevClose, buys, sells)
+                    }
                 }
             }
         },
@@ -1705,9 +1704,6 @@ private fun MineSubPage(
     }
 }
 
-/** 已实现统计粒度：月 / 日 / 年 */
-private enum class RealizedGranularity { MONTH, DAY, YEAR }
-
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 private fun OverviewScreen(
@@ -1716,38 +1712,22 @@ private fun OverviewScreen(
     feeConfig: FeeConfig,
     selectedTab: OverviewTab?,
     onSelectTab: (OverviewTab?) -> Unit,
+    realizedSelection: RealizedSelection,
+    onRealizedChange: (RealizedSelection) -> Unit,
     weekUi: WeeklyTrendViewModel.UiState,
     onRefreshTrends: () -> Unit,
     onRefreshData: () -> Unit,
     onOpenStock: (Int) -> Unit
 ) {
-    // Null represents the weekly trend tab; triggered plans occupy the third position.
-    val tabEntries: List<OverviewTab?> = listOf(
-        OverviewTab.FLOAT,
-        null,
-        OverviewTab.TRIGGERED,
-        OverviewTab.REALIZED,
-        OverviewTab.TRADES,
-        OverviewTab.VALUE,
-        OverviewTab.SHARES
-    )
+    val tabEntries = overviewTabs
     val tabLabels = tabEntries.map { it?.label ?: "周趋势" }
     val selected = tabEntries.indexOf(selectedTab).coerceAtLeast(0)
     val isPredict = tabEntries.getOrNull(selected) == null
     val dataTab = if (!isPredict) tabEntries[selected] else null
     val scope = rememberCoroutineScope()
     var dataRefreshing by remember { mutableStateOf(false) }
-    // 已实现标签的时间统计：日/月/年三档各自独立记忆，切换不丢已选值
-    var realizedGran by remember { mutableStateOf(RealizedGranularity.MONTH) }
-    var monthRange by remember { mutableStateOf<RealizedRange>(RealizedRange.ThisMonth) }
-    var dayRange by remember { mutableStateOf<RealizedRange>(RealizedRange.Day(System.currentTimeMillis())) }
-    var yearRange by remember { mutableStateOf<RealizedRange>(RealizedRange.Year(Calendar.getInstance().get(Calendar.YEAR))) }
-    // 当前生效区间
-    val realizedRange = when (realizedGran) {
-        RealizedGranularity.MONTH -> monthRange
-        RealizedGranularity.DAY -> dayRange
-        RealizedGranularity.YEAR -> yearRange
-    }
+    val today = LocalDate.now()
+    val realizedRange = realizedSelection.range(today)
     // 按 |值| 从大到小排序展示（市值即按大小，浮盈/已实现按绝对值）
     val entries = remember(accounts, dataTab, realizedRange) {
         if (dataTab == null || dataTab == OverviewTab.TRADES || dataTab == OverviewTab.TRIGGERED) emptyList()
@@ -1845,6 +1825,7 @@ private fun OverviewScreen(
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Text(
                 if (isPredict) "周趋势预测（未来 5 个交易日）"
+                else if (dataTab == OverviewTab.COST) "持仓成本分布（不含手续费）"
                 else if (dataTab == OverviewTab.REALIZED) "已实现 · ${realizedRangeLabel(realizedRange)}"
                 else if (dataTab == OverviewTab.TRADES) "全部交易记录（最新在上）"
                 else if (dataTab == OverviewTab.TRIGGERED) "已触发 · ${triggered.size}只股票"
@@ -1877,18 +1858,18 @@ private fun OverviewScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 FilterChip(
-                    selected = realizedGran == RealizedGranularity.DAY,
-                    onClick = { realizedGran = RealizedGranularity.DAY },
+                    selected = realizedSelection.granularity == RealizedGranularity.DAY,
+                    onClick = { onRealizedChange(realizedSelection.copy(granularity = RealizedGranularity.DAY)) },
                     label = { Text("日收益", fontSize = 12.sp) }
                 )
                 FilterChip(
-                    selected = realizedGran == RealizedGranularity.MONTH,
-                    onClick = { realizedGran = RealizedGranularity.MONTH },
+                    selected = realizedSelection.granularity == RealizedGranularity.MONTH,
+                    onClick = { onRealizedChange(realizedSelection.copy(granularity = RealizedGranularity.MONTH)) },
                     label = { Text("月收益", fontSize = 12.sp) }
                 )
                 FilterChip(
-                    selected = realizedGran == RealizedGranularity.YEAR,
-                    onClick = { realizedGran = RealizedGranularity.YEAR },
+                    selected = realizedSelection.granularity == RealizedGranularity.YEAR,
+                    onClick = { onRealizedChange(realizedSelection.copy(granularity = RealizedGranularity.YEAR)) },
                     label = { Text("年收益", fontSize = 12.sp) }
                 )
             }
@@ -1899,6 +1880,8 @@ private fun OverviewScreen(
             TriggeredPlansPanel(triggered, onOpenStock, Modifier.weight(1f))
         } else if (dataTab == OverviewTab.TRADES) {
             if (accounts.isEmpty()) EmptyText("暂无股票数据") else TradesSummaryList(accounts, onOpenStock, Modifier.weight(1f))
+        } else if (dataTab == OverviewTab.COST && entries.isEmpty()) {
+            EmptyText("暂无持仓")
         } else if (accounts.isEmpty()) {
             EmptyText("暂无股票数据")
         } else {
@@ -1913,13 +1896,9 @@ private fun OverviewScreen(
                 if (dataTab == OverviewTab.REALIZED) {
                     RealizedRangeSelector(
                         accounts = accounts,
-                        granularity = realizedGran,
-                        monthRange = monthRange,
-                        dayRange = dayRange,
-                        yearRange = yearRange,
-                        onMonth = { monthRange = it },
-                        onDay = { dayRange = it },
-                        onYear = { yearRange = it }
+                        selection = realizedSelection,
+                        today = today,
+                        onChange = onRealizedChange
                     )
                     val signedTotal = entries.sumOf { it.value }
                     Text(
@@ -1943,20 +1922,14 @@ private fun OverviewScreen(
                     )
                 }
                 // 图例（非 lazy，股票数有限；外层已整体可滚动）
-                entries.forEach { e ->
+                entries.forEachIndexed { index, e ->
                     // 仅浮盈为正的浮盈 tab 需要可卖提示；其余标签一律不标记
                     val note = if (dataTab == OverviewTab.FLOAT && e.value > 0.0001) sellableNotes[e.name] else null
                     OverviewLegendRow(
-                        e, dataTab, total, entries.indexOf(e),
+                        e, dataTab, total, index,
                         sellableNote = note,
                         floatPct = if (dataTab == OverviewTab.FLOAT) dayChangeByStock[e.name] else null,
-                        // 浮盈 tab：点击跳转到首页该股票的详情
-                        onClick = if (dataTab == OverviewTab.FLOAT) {
-                            {
-                                val idx = accounts.indexOfFirst { it.stock.name == e.name }
-                                if (idx >= 0) onOpenStock(idx)
-                            }
-                        } else null
+                        onClick = e.accountIndex?.let { accountIndex -> { onOpenStock(accountIndex) } }
                     )
                 }
             }
@@ -2017,26 +1990,21 @@ private fun TradesSummaryRow(stock: Stock, t: com.example.stocktracker.TradeReco
 @Composable
 private fun RealizedRangeSelector(
     accounts: List<StockAccount>,
-    granularity: RealizedGranularity,
-    monthRange: RealizedRange,
-    dayRange: RealizedRange,
-    yearRange: RealizedRange,
-    onMonth: (RealizedRange) -> Unit,
-    onDay: (RealizedRange) -> Unit,
-    onYear: (RealizedRange) -> Unit
+    selection: RealizedSelection,
+    today: LocalDate,
+    onChange: (RealizedSelection) -> Unit
 ) {
-    when (granularity) {
+    when (selection.granularity) {
         RealizedGranularity.MONTH -> {
             val months = remember(accounts) { realizedMonthTotals(accounts) }
             LazyColumn(Modifier.heightIn(max = 200.dp)) {
                 items(months) { (y, m, value) ->
-                    val selected = (monthRange is RealizedRange.Month &&
-                        (monthRange as RealizedRange.Month).year == y &&
-                        (monthRange as RealizedRange.Month).month == m)
+                    val month = RealizedRange.Month(y, m)
+                    val selected = selection.month == month
                     Row(
                         Modifier
                             .fillMaxWidth()
-                            .clickable { onMonth(RealizedRange.Month(y, m)) }
+                            .clickable { onChange(selection.copy(month = month)) }
                             .padding(vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
@@ -2059,11 +2027,11 @@ private fun RealizedRangeSelector(
             val years = remember(accounts) { realizedYearTotals(accounts) }
             LazyColumn(Modifier.heightIn(max = 200.dp)) {
                 items(years) { (y, value) ->
-                    val selected = (yearRange as? RealizedRange.Year)?.year == y
+                    val selected = (selection.year?.year ?: today.year) == y
                     Row(
                         Modifier
                             .fillMaxWidth()
-                            .clickable { onYear(RealizedRange.Year(y)) }
+                            .clickable { onChange(selection.copy(year = RealizedRange.Year(y))) }
                             .padding(vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
@@ -2083,50 +2051,31 @@ private fun RealizedRangeSelector(
             }
         }
         RealizedGranularity.DAY -> {
-            val nowCal = Calendar.getInstance()
-            val selCal = (dayRange as? RealizedRange.Day)?.dateMillis?.let { Calendar.getInstance().apply { timeInMillis = it } }
-            var displayYear by remember { mutableStateOf(selCal?.get(Calendar.YEAR) ?: nowCal.get(Calendar.YEAR)) }
-            var displayMonth by remember { mutableStateOf((selCal?.get(Calendar.MONTH) ?: nowCal.get(Calendar.MONTH)) + 1) }
-            val dayTotals = remember(accounts, displayYear, displayMonth) {
-                realizedDayTotalsInMonth(accounts, displayYear, displayMonth)
+            val latest = latestWeekday(today)
+            val selectedDay = selection.selectedDay(today)
+            val month = selection.calendarMonth ?: YearMonth.from(selectedDay)
+            val dayTotals = remember(accounts, month) {
+                realizedDayTotalsInMonth(accounts, month.year, month.monthValue)
             }
-            val firstCal = Calendar.getInstance().apply {
-                set(Calendar.YEAR, displayYear)
-                set(Calendar.MONTH, displayMonth - 1)
-                set(Calendar.DAY_OF_MONTH, 1)
-            }
-            val firstWeekday = firstCal.get(Calendar.DAY_OF_WEEK) // 1=周日 .. 7=周六
-            val leading = (firstWeekday + 5) % 7                    // 周一开头需要的空位
-            val daysInM = daysInMonth(displayYear, displayMonth)
-            // 今天（用于隐藏未来天数、禁用翻到未来、今日按钮）
-            val todayCal = Calendar.getInstance()
-            val todayY = todayCal.get(Calendar.YEAR)
-            val todayM = todayCal.get(Calendar.MONTH) + 1
-            val todayD = todayCal.get(Calendar.DAY_OF_MONTH)
-            val canGoNext = displayYear < todayY || (displayYear == todayY && displayMonth < todayM)
+            val weeks = remember(month, today) { realizedCalendarWeeks(month, today) }
             Column {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    TextButton(onClick = {
-                        displayMonth--
-                        if (displayMonth == 0) {
-                            displayMonth = 12
-                            displayYear--
-                        }
-                    }) { Text("◀") }
-                    Text("$displayYear 年 $displayMonth 月", fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f), textAlign = TextAlign.Center)
+                    TextButton(onClick = { onChange(selection.copy(calendarMonth = month.minusMonths(1))) }) {
+                        Text("◀")
+                    }
+                    Text(
+                        "${month.year} 年 ${month.monthValue} 月",
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.weight(1f),
+                        textAlign = TextAlign.Center
+                    )
                     TextButton(
-                        onClick = {
-                            displayMonth++
-                            if (displayMonth == 13) {
-                                displayMonth = 1
-                                displayYear++
-                            }
-                        },
-                        enabled = canGoNext
+                        onClick = { onChange(selection.copy(calendarMonth = month.plusMonths(1))) },
+                        enabled = month < YearMonth.from(latest)
                     ) { Text("▶") }
                 }
                 Row(Modifier.fillMaxWidth()) {
-                    listOf("一", "二", "三", "四", "五", "六", "日").forEach { w ->
+                    listOf("一", "二", "三", "四", "五").forEach { w ->
                         Text(
                             w, fontSize = 11.sp,
                             color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f),
@@ -2136,39 +2085,20 @@ private fun RealizedRangeSelector(
                     }
                 }
                 Spacer(Modifier.height(4.dp))
-                // 日期网格：周一开头，空位补全；未来日期不展示（空位）
-                val totalCells = leading + daysInM
-                val rows = (totalCells + 6) / 7
-                (0 until rows).forEach { r ->
+                weeks.forEach { week ->
                     Row(Modifier.fillMaxWidth()) {
-                        (0 until 7).forEach { c ->
-                            val idx = r * 7 + c
-                            val day = idx - leading + 1
-                            val isFuture = displayYear > todayY || (displayYear == todayY && (displayMonth > todayM || (displayMonth == todayM && day > todayD)))
-                            if (day in 1..daysInM && !isFuture) {
+                        week.forEach { date ->
+                            if (date != null) {
+                                val day = date.dayOfMonth
                                 val value = dayTotals[day - 1]
-                                val isSelected = (dayRange as? RealizedRange.Day)?.let { sel ->
-                                    val sc = Calendar.getInstance().apply { timeInMillis = sel.dateMillis }
-                                    sc.get(Calendar.YEAR) == displayYear && sc.get(Calendar.MONTH) + 1 == displayMonth && sc.get(Calendar.DAY_OF_MONTH) == day
-                                } ?: false
+                                val isSelected = date == selectedDay
                                 Column(
                                     horizontalAlignment = Alignment.CenterHorizontally,
                                     modifier = Modifier
                                         .weight(1f)
                                         .clip(RoundedCornerShape(6.dp))
                                         .background(if (isSelected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.4f) else Color.Transparent)
-                                        .clickable {
-                                            val cal = Calendar.getInstance().apply {
-                                                set(Calendar.YEAR, displayYear)
-                                                set(Calendar.MONTH, displayMonth - 1)
-                                                set(Calendar.DAY_OF_MONTH, day)
-                                                set(Calendar.HOUR_OF_DAY, 12)
-                                                set(Calendar.MINUTE, 0)
-                                                set(Calendar.SECOND, 0)
-                                                set(Calendar.MILLISECOND, 0)
-                                            }
-                                            onDay(RealizedRange.Day(cal.timeInMillis))
-                                        }
+                                        .clickable { onChange(selection.selectDay(date)) }
                                         .padding(vertical = 4.dp)
                                 ) {
                                     Text(day.toString(), fontSize = 11.sp)
@@ -2184,29 +2114,15 @@ private fun RealizedRangeSelector(
                         }
                     }
                 }
-                // 右下角「今日」圆形按钮：一键跳回今天并选中今日
                 Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
                     Surface(
-                        onClick = {
-                            displayYear = todayY
-                            displayMonth = todayM
-                            val cal = Calendar.getInstance().apply {
-                                set(Calendar.YEAR, todayY)
-                                set(Calendar.MONTH, todayM - 1)
-                                set(Calendar.DAY_OF_MONTH, todayD)
-                                set(Calendar.HOUR_OF_DAY, 12)
-                                set(Calendar.MINUTE, 0)
-                                set(Calendar.SECOND, 0)
-                                set(Calendar.MILLISECOND, 0)
-                            }
-                            onDay(RealizedRange.Day(cal.timeInMillis))
-                        },
+                        onClick = { onChange(selection.selectDay(latest)) },
                         shape = CircleShape,
                         color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f),
                         border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.4f))
                     ) {
                         Text(
-                            "今日",
+                            if (latest == today) "今日" else "周五",
                             fontSize = 12.sp,
                             color = MaterialTheme.colorScheme.primary,
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
@@ -2301,7 +2217,7 @@ private fun DonutChart(entries: List<OverviewEntry>, tab: OverviewTab, total: Do
     // 中心合计 = 真实符号求和（赚亏相抵）；total 用于画弧/占比（绝对值）
     val signedTotal = entries.sumOf { it.value }
     Box(Modifier.fillMaxWidth().padding(vertical = 10.dp), contentAlignment = Alignment.Center) {
-        Canvas(Modifier.size(170.dp)) {
+        Canvas(Modifier.size(if (tab == OverviewTab.COST) 200.dp else 170.dp)) {
             val stroke = 34.dp.toPx()
             // 弧线内缩半个描边宽度，保证描边完整落在画布内（外层滚动裁剪时不会被削顶）
             val inset = stroke / 2
@@ -2314,7 +2230,7 @@ private fun DonutChart(entries: List<OverviewEntry>, tab: OverviewTab, total: Do
                     drawArc(
                         color = overviewColor(e, tab, i),
                         startAngle = start,
-                        sweepAngle = (sweep - 1.5f).coerceAtLeast(0f),
+                        sweepAngle = if (tab == OverviewTab.COST) sweep else (sweep - 1.5f).coerceAtLeast(0f),
                         useCenter = false,
                         topLeft = Offset(inset, inset),
                         size = arcSize,
@@ -2325,8 +2241,14 @@ private fun DonutChart(entries: List<OverviewEntry>, tab: OverviewTab, total: Do
             }
         }
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            Text(tab.label, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f))
-            if (tab == OverviewTab.SHARES) {
+            Text(
+                if (tab == OverviewTab.COST) "总成本" else tab.label,
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
+            )
+            if (tab == OverviewTab.COST) {
+                Text(formatMoney(signedTotal), fontWeight = FontWeight.Bold, fontSize = 15.sp)
+            } else if (tab == OverviewTab.SHARES) {
                 Text("合计 ${signedTotal.toLong()} 股", fontWeight = FontWeight.Bold, fontSize = 15.sp)
             } else {
                 Text("合计 ${signedMoney(signedTotal)}", fontWeight = FontWeight.Bold, fontSize = 15.sp)
@@ -2342,7 +2264,7 @@ private val overviewPalette = listOf(
 )
 
 private fun overviewColor(e: OverviewEntry, tab: OverviewTab, index: Int): Color = when (tab) {
-    OverviewTab.VALUE, OverviewTab.SHARES -> overviewPalette[index % overviewPalette.size]
+    OverviewTab.COST, OverviewTab.VALUE, OverviewTab.SHARES -> overviewPalette[index % overviewPalette.size]
     else -> if (e.value >= 0) UpColor else DownColor
 }
 
@@ -2390,11 +2312,11 @@ private fun OverviewLegendRow(
                 color = MaterialTheme.colorScheme.onSurface
             )
         } else {
-            val sign = if (e.value > 0 && tab != OverviewTab.VALUE) "+" else ""
+            val isPnl = tab == OverviewTab.FLOAT || tab == OverviewTab.REALIZED
             Text(
-                sign + formatMoney(e.value),
+                if (isPnl && e.value > 0) signedMoney(e.value) else formatMoney(e.value),
                 fontSize = 13.sp, fontWeight = FontWeight.Bold,
-                color = if (tab == OverviewTab.VALUE) MaterialTheme.colorScheme.onSurface else color
+                color = if (isPnl) color else MaterialTheme.colorScheme.onSurface
             )
         }
         Spacer(Modifier.width(8.dp))
